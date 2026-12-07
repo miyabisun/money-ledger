@@ -124,6 +124,29 @@ async fn seed_accounts(client: &reqwest::Client, server: &Server) -> (i64, i64, 
     (bank_id, card_id, sec_id, rule_id)
 }
 
+async fn seed_import_review(client: &reqwest::Client, server: &Server, card_id: i64) {
+    let _ = client
+        .post(server.url("/api/account-mappings"))
+        .json(&json!({
+            "provider": "moneytree",
+            "external_account_key": "サンプルカード / メインカード",
+            "account_id": card_id
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let mt_csv = "日付,金額,内容,金融機関,口座,カテゴリ\n\
+                  2026-12-07,-10300,海外オンラインストア,サンプルカード,メインカード,通信費\n";
+    let _ = client
+        .post(server.url("/api/import/moneytree?filename=e2e.csv"))
+        .header("Content-Type", "text/csv")
+        .body(mt_csv)
+        .send()
+        .await
+        .unwrap();
+}
+
 async fn seed_fictional_data(server: &Server) {
     let client = reqwest::Client::new();
     let (bank_id, card_id, sec_id, rule_id) = seed_accounts(&client, server).await;
@@ -165,12 +188,25 @@ async fn seed_fictional_data(server: &Server) {
                     "merchant": "サンプルスーパー",
                     "category": "食費",
                     "external_key": "e2e:tx:2"
+                },
+                {
+                    "account_id": card_id,
+                    "occurred_on": "2026-12-06",
+                    "kind": "expense",
+                    "amount_yen": 10000,
+                    "status": "tentative",
+                    "merchant": "Visa加盟店",
+                    "category": "未分類",
+                    "memo": "外貨仮売上",
+                    "external_key": "e2e:tx:fx"
                 }
             ]
         }))
         .send()
         .await
         .unwrap();
+
+    seed_import_review(&client, server, card_id).await;
 
     let _ = client
         .post(server.url("/api/holdings/trade"))
@@ -242,7 +278,7 @@ async fn check_viewport(page: &Page, server: &Server, width: u32, height: u32, t
     }
 
     // Visit all tabs and verify zero horizontal overflow on each
-    for tab_id in ["tab-ledger", "tab-manage", "tab-reports"] {
+    for tab_id in ["tab-ledger", "tab-import", "tab-manage", "tab-reports"] {
         page.js(
             "document.getElementById(arguments[0]).click();",
             json!([tab_id]),
@@ -266,10 +302,9 @@ async fn check_viewport(page: &Page, server: &Server, width: u32, height: u32, t
             "{width}x{height} {theme} {tab_id}: horizontal overflow detected"
         );
         if let Some(dir) = screenshot_dir()
-            && width == 1440
-            && theme == "dark"
+            && (tab_id == "tab-import" || (width == 1440 && theme == "dark"))
         {
-            page.screenshot(&dir.join(format!("{tab_id}-1440x900-dark.png")))
+            page.screenshot(&dir.join(format!("{tab_id}-{width}x{height}-{theme}.png")))
                 .await;
         }
     }

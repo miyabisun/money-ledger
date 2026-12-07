@@ -1,6 +1,7 @@
 import type {
   Account,
   AccountKind,
+  AccountMapping,
   AssetKind,
   Bill,
   BillStatus,
@@ -8,8 +9,11 @@ import type {
   BsSummary,
   CategoryRule,
   Holding,
+  ImportProvider,
+  ImportReport,
   PaymentMethod,
   PlSummary,
+  ReviewItem,
   RunwayReport,
   Transaction,
   TransactionKind,
@@ -220,4 +224,65 @@ export const api = {
   getPl: (month: string) =>
     request<PlSummary>(`/api/summary/pl?month=${encodeURIComponent(month)}`),
   getBs: () => request<BsSummary>("/api/summary/bs"),
+
+  getAccountMappings: (provider?: ImportProvider) =>
+    request<AccountMapping[]>(
+      provider
+        ? `/api/account-mappings?provider=${encodeURIComponent(provider)}`
+        : "/api/account-mappings",
+    ),
+  upsertAccountMapping: (body: {
+    provider: ImportProvider;
+    external_account_key: string;
+    account_id: number;
+  }) =>
+    request<AccountMapping>("/api/account-mappings", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteAccountMapping: (id: number) =>
+    request<void>(`/api/account-mappings/${id}`, { method: "DELETE" }),
+
+  getReviewItems: () => request<ReviewItem[]>("/api/reconciliation/reviews"),
+  resolveReview: (
+    id: number,
+    body: {
+      action: "merge" | "confirm_separate";
+      target_transaction_id?: number;
+    },
+  ) =>
+    request<Transaction>(`/api/transactions/${id}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  importStatement: async (
+    provider: ImportProvider,
+    file: File,
+    dryRun: boolean,
+  ): Promise<ImportReport> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    form.append("dry_run", dryRun ? "true" : "false");
+    const response = await fetch(
+      `/api/import/${provider}?dry_run=${dryRun ? "true" : "false"}`,
+      {
+        method: "POST",
+        body: form,
+      },
+    );
+    if (!response.ok) {
+      let message = `HTTP ${response.status}`;
+      try {
+        const data = (await response.json()) as { message?: string };
+        if (data.message) {
+          message = data.message;
+        }
+      } catch {
+        // keep status fallback
+      }
+      throw new Error(message);
+    }
+    return (await response.json()) as ImportReport;
+  },
 };

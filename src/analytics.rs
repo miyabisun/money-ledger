@@ -23,6 +23,9 @@ pub fn compute_account_balance(account: &Account, transactions: &[Transaction]) 
         .and_then(|s| Date::parse_prefix(s).ok());
     let mut balance = account.anchored_balance_yen;
     for tx in transactions {
+        if tx.status == TransactionStatus::NeedsReview {
+            continue;
+        }
         let Ok(tx_date) = Date::parse(&tx.occurred_on) else {
             continue;
         };
@@ -337,7 +340,10 @@ pub fn compute_pl(transactions: &[Transaction], month: &str) -> PlSummary {
     let mut inc_map: BTreeMap<String, i64> = BTreeMap::new();
 
     for tx in transactions {
-        if !tx.occurred_on.starts_with(month) {
+        if !tx.occurred_on.starts_with(month)
+            || tx.exclude_from_pl
+            || tx.status == TransactionStatus::NeedsReview
+        {
             continue;
         }
         let cat = if tx.category.trim().is_empty() {
@@ -650,6 +656,7 @@ mod tests {
                 source: "mail".to_owned(),
                 external_key: None,
                 evidence_url: None,
+                exclude_from_pl: false,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
@@ -668,6 +675,7 @@ mod tests {
                 source: "mail".to_owned(),
                 external_key: None,
                 evidence_url: None,
+                exclude_from_pl: false,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
@@ -703,6 +711,7 @@ mod tests {
                 source: "manual".to_owned(),
                 external_key: None,
                 evidence_url: None,
+                exclude_from_pl: false,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
@@ -720,6 +729,7 @@ mod tests {
                 source: "manual".to_owned(),
                 external_key: None,
                 evidence_url: None,
+                exclude_from_pl: false,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
@@ -737,6 +747,7 @@ mod tests {
                 source: "manual".to_owned(),
                 external_key: None,
                 evidence_url: None,
+                exclude_from_pl: false,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
@@ -821,6 +832,7 @@ mod tests {
                 source: "manual".to_owned(),
                 external_key: None,
                 evidence_url: None,
+                exclude_from_pl: false,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
@@ -839,6 +851,7 @@ mod tests {
                 source: "manual".to_owned(),
                 external_key: None,
                 evidence_url: None,
+                exclude_from_pl: false,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
@@ -857,6 +870,7 @@ mod tests {
                 source: "manual".to_owned(),
                 external_key: None,
                 evidence_url: None,
+                exclude_from_pl: false,
                 created_at: String::new(),
                 updated_at: String::new(),
             },

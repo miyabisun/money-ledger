@@ -466,8 +466,105 @@ pub struct Transaction {
     pub source: String,
     pub external_key: Option<String>,
     pub evidence_url: Option<String>,
+    #[serde(default)]
+    pub exclude_from_pl: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportProvider {
+    Moneytree,
+    Moneyforward,
+}
+
+impl ImportProvider {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Moneytree => "moneytree",
+            Self::Moneyforward => "moneyforward",
+        }
+    }
+
+    /// Parses canonical import provider string.
+    ///
+    /// # Errors
+    /// Returns an error if unknown.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "moneytree" => Ok(Self::Moneytree),
+            "moneyforward" => Ok(Self::Moneyforward),
+            other => Err(format!("invalid import provider: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountMapping {
+    pub id: i64,
+    pub provider: ImportProvider,
+    pub external_account_key: String,
+    pub account_id: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewAccountMapping {
+    #[serde(default = "default_import_provider")]
+    pub provider: ImportProvider,
+    pub external_account_key: String,
+    pub account_id: i64,
+}
+
+fn default_import_provider() -> ImportProvider {
+    ImportProvider::Moneytree
+}
+
+impl NewAccountMapping {
+    /// Validates account mapping fields.
+    ///
+    /// # Errors
+    /// Returns an error if `external_account_key` is blank.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.external_account_key.trim().is_empty() {
+            return Err("external_account_key must not be empty".to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewCandidate {
+    pub candidate_transaction_id: i64,
+    pub reason: String,
+    pub amount_diff_yen: i64,
+    pub date_diff_days: i64,
+    pub candidate: Transaction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewItem {
+    pub transaction: Transaction,
+    pub candidates: Vec<ReviewCandidate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveReviewAction {
+    Merge,
+    ConfirmSeparate,
+}
+
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveReviewRequest {
+    pub action: ResolveReviewAction,
+    #[serde(default)]
+    pub target_transaction_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]

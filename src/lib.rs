@@ -4,6 +4,7 @@ pub mod db;
 pub mod domain;
 pub mod error;
 pub mod http;
+pub mod importer;
 pub mod mcp;
 pub mod notify;
 
@@ -442,6 +443,477 @@ mod tests {
         assert!(
             body.contains("money-ledger"),
             "MCP server info includes money-ledger"
+        );
+    }
+
+    async fn req_raw(
+        router: &axum::Router,
+        uri: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+        (status, val)
+    }
+
+    async fn seed_moneytree_scenario(router: &axum::Router) -> (i64, i64) {
+        let (st, bank) = req_json(
+            router,
+            "POST",
+            "/api/accounts",
+            Some(json!({
+                "name": "メイン銀行",
+                "kind": "bank",
+                "institution": "サンプル銀行",
+                "anchored_balance_yen": 200_000,
+                "anchored_at": "2026-12-01"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "bank created");
+        let bank_id = bank["id"].as_i64().unwrap();
+
+        let (st, card) = req_json(
+            router,
+            "POST",
+            "/api/accounts",
+            Some(json!({
+                "name": "メインカード",
+                "kind": "credit_card",
+                "institution": "サンプルカード"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "card created");
+        let card_id = card["id"].as_i64().unwrap();
+
+        let (st, rule) = req_json(
+            router,
+            "POST",
+            "/api/billing-rules",
+            Some(json!({
+                "name": "メインカード27日引落",
+                "card_account_id": card_id,
+                "withdrawal_account_id": bank_id,
+                "closing_day": 31,
+                "withdrawal_day": 27,
+                "shift_to_next_business_day": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "rule created");
+        let rule_id = rule["id"].as_i64().unwrap();
+
+        let (st, bill) = req_json(
+            router,
+            "POST",
+            "/api/bills",
+            Some(json!({
+                "title": "メインカード 12月請求",
+                "issuer": "サンプルカード",
+                "billing_rule_id": rule_id,
+                "due_date": "2026-12-27",
+                "amount_yen": 50_000,
+                "external_key": "bill:mt:1"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "bill created");
+        let bill_id = bill["id"].as_i64().unwrap();
+
+        let (st, _) = req_json(
+            router,
+            "POST",
+            "/api/transactions/ingest",
+            Some(json!({
+                "transactions": [
+                    {
+                        "account_id": card_id,
+                        "occurred_on": "2026-12-04",
+                        "kind": "expense",
+                        "amount_yen": 3200,
+                        "status": "tentative",
+                        "merchant": "Visa加盟店",
+                        "category": "未分類",
+                        "memo": "手入力メモ",
+                        "source": "mail",
+                        "external_key": "mail:strict:1",
+                        "evidence_url": "https://shoebox.example/doc/strict"
+                    },
+                    {
+                        "account_id": card_id,
+                        "occurred_on": "2026-12-06",
+                        "kind": "expense",
+                        "amount_yen": 10000,
+                        "status": "tentative",
+                        "merchant": "Visa加盟店",
+                        "category": "未分類",
+                        "memo": "外貨仮売上",
+                        "source": "mail",
+                        "external_key": "mail:fx:1",
+                        "evidence_url": "https://shoebox.example/doc/fx"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "tentative txs seeded");
+        (card_id, bill_id)
+    }
+
+    async fn verify_moneytree_post_import(router: &axum::Router, bill_id: i64, csv: &str) {
+        let (st, txs) = req_json(router, "GET", "/api/transactions", None).await;
+        assert_eq!(st, StatusCode::OK, "list txs");
+        let promoted = txs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["external_key"] == "mail:strict:1")
+            .unwrap();
+        assert_eq!(promoted["status"], "confirmed", "promoted to confirmed");
+        assert_eq!(promoted["merchant"], "サンプル書店", "merchant updated");
+        assert_eq!(promoted["memo"], "手入力メモ", "manual memo preserved");
+        assert_eq!(
+            promoted["evidence_url"], "https://shoebox.example/doc/strict",
+            "evidence_url preserved"
+        );
+
+        let (st, bills) = req_json(router, "GET", "/api/bills", None).await;
+        assert_eq!(st, StatusCode::OK, "list bills");
+        let b = bills
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == bill_id)
+            .unwrap();
+        assert_eq!(b["status"], "paid", "bill settled to paid");
+
+        let (st, pl) = req_json(router, "GET", "/api/summary/pl?month=2026-12", None).await;
+        assert_eq!(st, StatusCode::OK, "pl ok");
+        assert_eq!(
+            pl["total_expense_yen"], 14_280,
+            "bill transfer excluded from PL, both 540 purchases kept"
+        );
+
+        let (st, reviews) = req_json(router, "GET", "/api/reconciliation/reviews", None).await;
+        assert_eq!(st, StatusCode::OK, "reviews ok");
+        assert_eq!(reviews.as_array().unwrap().len(), 1, "1 review item");
+        let rev_tx_id = reviews[0]["transaction"]["id"].as_i64().unwrap();
+        let cand_tx_id = reviews[0]["candidates"][0]["candidate_transaction_id"]
+            .as_i64()
+            .unwrap();
+        let (st, merged) = req_json(
+            router,
+            "POST",
+            &format!("/api/transactions/{rev_tx_id}/resolve"),
+            Some(json!({ "action": "merge", "target_transaction_id": cand_tx_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "merge ok");
+        assert_eq!(merged["status"], "confirmed", "merged tx confirmed");
+        assert_eq!(merged["amount_yen"], 10_300, "confirmed FX amount applied");
+        assert_eq!(merged["memo"], "外貨仮売上", "tentative memo preserved");
+        assert_eq!(
+            merged["evidence_url"], "https://shoebox.example/doc/fx",
+            "tentative evidence preserved"
+        );
+
+        let (st, reimport) = req_raw(
+            router,
+            "/api/import/moneytree?filename=mt.csv",
+            "text/csv",
+            csv.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "reimport ok");
+        assert_eq!(reimport["imported"], 0, "0 imported on reimport");
+        assert_eq!(
+            reimport["reconciled_tentative"], 0,
+            "0 promoted on reimport"
+        );
+        assert_eq!(reimport["needs_review"], 0, "0 needs_review on reimport");
+        assert_eq!(reimport["deduplicated"], 5, "all 5 rows deduplicated");
+    }
+
+    #[tokio::test]
+    async fn moneytree_import_reconciles_tentative_bills_reviews_and_deduplicates() {
+        let router = test_app();
+        let (card_id, bill_id) = seed_moneytree_scenario(&router).await;
+        let csv = "\u{FEFF}日付,金額,内容,金融機関,口座名,カテゴリ\n\
+                   2026-12-05,-3200,サンプル書店,架空カード社,未登録カード口座,書籍\n\
+                   2026-12-07,-10300,海外クラウド利用,架空カード社,未登録カード口座,通信費\n\
+                   2026-12-08,-540,サンプルコンビニ,架空カード社,未登録カード口座,食費\n\
+                   2026-12-08,-540,サンプルコンビニ,架空カード社,未登録カード口座,食費\n\
+                   2026-12-28,-50000,口座振替 サンプルカード,サンプル銀行,メイン銀行,未分類\n";
+
+        let (st, preview) = req_raw(
+            &router,
+            "/api/import/moneytree?dry_run=true&filename=mt.csv",
+            "text/csv",
+            csv.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "dry_run ok");
+        assert_eq!(
+            preview["unmapped_accounts"].as_array().unwrap().len(),
+            1,
+            "1 unmapped account reported"
+        );
+        let ext_key = preview["unmapped_accounts"][0]["external_account_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (st, _) = req_raw(
+            &router,
+            "/api/import/moneytree?filename=mt.csv",
+            "text/csv",
+            csv.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "unmapped blocks real import");
+
+        let (st, _) = req_json(
+            &router,
+            "POST",
+            "/api/account-mappings",
+            Some(json!({
+                "provider": "moneytree",
+                "external_account_key": ext_key,
+                "account_id": card_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "mapping saved");
+
+        let (st, report) = req_raw(
+            &router,
+            "/api/import/moneytree?filename=mt.csv",
+            "text/csv",
+            csv.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "real import ok: {report}");
+        assert_eq!(
+            report["reconciled_tentative"], 1,
+            "1 strict tentative promoted"
+        );
+        assert_eq!(report["needs_review"], 1, "1 fuzzy FX flagged needs_review");
+        assert_eq!(report["settled_bills"], 1, "1 scheduled bill settled");
+        assert_eq!(report["imported"], 3, "2 same-day convenience + 1 transfer");
+        assert!(
+            report["last_reconciled_at"].is_string(),
+            "last_reconciled_at set"
+        );
+
+        verify_moneytree_post_import(&router, bill_id, csv).await;
+    }
+
+    #[tokio::test]
+    async fn moneyforward_csv_import_and_invalid_file_rollback() {
+        let router = test_app();
+        let (st, _) = req_json(
+            &router,
+            "POST",
+            "/api/accounts",
+            Some(json!({
+                "name": "メイン銀行",
+                "kind": "bank",
+                "institution": "メイン銀行",
+                "anchored_balance_yen": 100_000,
+                "anchored_at": "2026-12-01"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "bank created");
+
+        let mf_csv = "計算対象,日付,内容,金額（円）,保有金融機関,大項目,中項目,メモ,振替,ID\n\
+                      1,2026/12/05,サンプルスーパー,-2500,メイン銀行,食費,食料品,特売,0,MF-101\n\
+                      0,2026/12/06,集計除外テスト,-1000,メイン銀行,その他,未分類,,0,MF-102\n\
+                      1,2026/12/07,振替出金,-20000,メイン銀行,未分類,未分類,,1,MF-103\n";
+        let (cp932, _, err) = encoding_rs::SHIFT_JIS.encode(mf_csv);
+        assert!(!err, "cp932 encoded");
+
+        // dry_run does not mutate DB
+        let (st, dry) = req_raw(
+            &router,
+            "/api/import/moneyforward?dry_run=true",
+            "text/csv",
+            cp932.to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "mf dry_run ok");
+        assert_eq!(dry["imported"], 3, "3 rows previewed");
+        let (_, txs_before) = req_json(&router, "GET", "/api/transactions", None).await;
+        assert_eq!(
+            txs_before.as_array().unwrap().len(),
+            0,
+            "dry_run left DB empty"
+        );
+
+        // Invalid CSV (row 2 has bad amount) returns 400 and rolls back completely
+        let bad_csv = "計算対象,日付,内容,金額（円）,保有金融機関,大項目,中項目,メモ,振替,ID\n\
+                       1,2026/12/05,正常行,-1000,メイン銀行,食費,食料品,,0,MF-BAD1\n\
+                       1,2026/12/06,壊れた行,NOT_A_NUMBER,メイン銀行,食費,食料品,,0,MF-BAD2\n";
+        let (st, _) = req_raw(
+            &router,
+            "/api/import/moneyforward",
+            "text/csv",
+            bad_csv.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "invalid csv rejected");
+        let (_, txs_after_bad) = req_json(&router, "GET", "/api/transactions", None).await;
+        assert_eq!(
+            txs_after_bad.as_array().unwrap().len(),
+            0,
+            "invalid csv rolled back completely"
+        );
+
+        // Real MF import
+        let (st, real) = req_raw(
+            &router,
+            "/api/import/moneyforward",
+            "text/csv",
+            cp932.to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "mf import ok");
+        assert_eq!(real["imported"], 3, "3 MF rows imported");
+
+        // PL only includes MF-101 (2500); MF-102 is calc_target=0 and MF-103 is transfer=1
+        let (st, pl) = req_json(&router, "GET", "/api/summary/pl?month=2026-12", None).await;
+        assert_eq!(st, StatusCode::OK, "pl ok");
+        assert_eq!(
+            pl["total_expense_yen"], 2500,
+            "only calc_target=1 non-transfer in PL"
+        );
+
+        // Re-import -> 0 imported, 3 deduplicated
+        let (st, again) = req_raw(
+            &router,
+            "/api/import/moneyforward",
+            "text/csv",
+            cp932.to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "mf re-import ok");
+        assert_eq!(again["imported"], 0, "0 new on re-import");
+        assert_eq!(
+            again["deduplicated"], 3,
+            "3 deduplicated via moneyforward:<ID>"
+        );
+    }
+
+    fn multipart_body(boundary: &str, filename: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(payload);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    #[tokio::test]
+    async fn multipart_xlsx_import_and_confirm_separate_resolution() {
+        let router = test_app();
+        let (st, card) = req_json(
+            &router,
+            "POST",
+            "/api/accounts",
+            Some(json!({
+                "name": "メインカード",
+                "kind": "credit_card",
+                "institution": "サンプルカード"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "card created");
+        let card_id = card["id"].as_i64().unwrap();
+
+        let (st, _) = req_json(
+            &router,
+            "POST",
+            "/api/transactions/ingest",
+            Some(json!({
+                "transactions": [
+                    { "account_id": card_id, "occurred_on": "2026-12-05", "kind": "expense", "amount_yen": 1500, "status": "tentative", "merchant": "Visa加盟店", "external_key": "mail:dup:1" },
+                    { "account_id": card_id, "occurred_on": "2026-12-06", "kind": "expense", "amount_yen": 1500, "status": "tentative", "merchant": "Visa加盟店", "external_key": "mail:dup:2" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "tentatives seeded");
+
+        let xlsx = crate::importer::tests::build_test_xlsx(&[
+            vec!["日付", "金額", "内容", "金融機関", "口座", "カテゴリ"],
+            vec![
+                "2026-12-07",
+                "-1500",
+                "サンプルカフェ",
+                "サンプルカード",
+                "メインカード",
+                "カフェ",
+            ],
+        ]);
+        let boundary = "----ml-test-boundary";
+        let (st, report) = req_raw(
+            &router,
+            "/api/import/moneytree",
+            &format!("multipart/form-data; boundary={boundary}"),
+            multipart_body(boundary, "statement.xlsx", &xlsx),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "multipart xlsx ok: {report}");
+        assert_eq!(report["needs_review"], 1, "conflict flagged needs_review");
+
+        let (st, reviews) = req_json(&router, "GET", "/api/reconciliation/reviews", None).await;
+        assert_eq!(st, StatusCode::OK, "reviews ok");
+        assert_eq!(
+            reviews[0]["candidates"].as_array().unwrap().len(),
+            2,
+            "both competing tentatives linked"
+        );
+        let rev_id = reviews[0]["transaction"]["id"].as_i64().unwrap();
+        let (st, resolved) = req_json(
+            &router,
+            "POST",
+            &format!("/api/transactions/{rev_id}/resolve"),
+            Some(json!({ "action": "confirm_separate" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "confirm_separate ok");
+        assert_eq!(
+            resolved["status"], "confirmed",
+            "resolved as separate confirmed"
+        );
+
+        let (st, reviews_after) =
+            req_json(&router, "GET", "/api/reconciliation/reviews", None).await;
+        assert_eq!(st, StatusCode::OK, "reviews after ok");
+        assert_eq!(
+            reviews_after.as_array().unwrap().len(),
+            0,
+            "review queue empty after resolution"
         );
     }
 }

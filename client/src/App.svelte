@@ -1,28 +1,33 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import Header from "./lib/Header.svelte";
   import { api } from "./lib/api";
   import { currentYearMonth } from "./lib/format";
   import type {
     Account,
+    AccountMapping,
     Bill,
     BillingRule,
     BsSummary,
     CategoryRule,
     Holding,
     PlSummary,
+    ReviewItem,
     RunwayReport,
     Transaction,
   } from "./lib/types";
+  import ImportTab from "./pages/ImportTab.svelte";
   import LedgerTab from "./pages/LedgerTab.svelte";
   import ManageTab from "./pages/ManageTab.svelte";
   import ReportsTab from "./pages/ReportsTab.svelte";
   import RunwayTab from "./pages/RunwayTab.svelte";
 
-  type TabId = "runway" | "ledger" | "manage" | "reports";
+  type TabId = "runway" | "ledger" | "import" | "manage" | "reports";
 
   const TABS: { id: TabId; label: string }[] = [
     { id: "runway", label: "資金繰り" },
     { id: "ledger", label: "取引・請求" },
+    { id: "import", label: "取込・突合" },
     { id: "manage", label: "口座・証券・規則" },
     { id: "reports", label: "収支・資産" },
   ];
@@ -41,6 +46,8 @@
   let transactions = $state<Transaction[]>([]);
   let categoryRules = $state<CategoryRule[]>([]);
   let holdings = $state<Holding[]>([]);
+  let accountMappings = $state<AccountMapping[]>([]);
+  let reviewItems = $state<ReviewItem[]>([]);
   let pl = $state<PlSummary | null>(null);
   let bs = $state<BsSummary | null>(null);
 
@@ -48,7 +55,7 @@
     loadState = runway ? "ready" : "loading";
     errorMessage = null;
     try {
-      const [r, accs, brs, bsList, txs, crs, hlds, plData, bsData] =
+      const [r, accs, brs, bsList, txs, crs, hlds, maps, revs, plData, bsData] =
         await Promise.all([
           api.getRunway(),
           api.getAccounts(),
@@ -57,6 +64,8 @@
           api.getTransactions(),
           api.getCategoryRules(),
           api.getHoldings(),
+          api.getAccountMappings(),
+          api.getReviewItems(),
           api.getPl(month),
           api.getBs(),
         ]);
@@ -67,6 +76,8 @@
       transactions = txs;
       categoryRules = crs;
       holdings = hlds;
+      accountMappings = maps;
+      reviewItems = revs;
       pl = plData;
       bs = bsData;
       loadState = "ready";
@@ -104,7 +115,7 @@
     tabButtons[next]?.focus();
   }
 
-  $effect(() => {
+  onMount(() => {
     void loadAll();
   });
 </script>
@@ -153,6 +164,13 @@
         <RunwayTab {runway} {accounts} {billingRules} onrefresh={loadAll} />
       {:else if activeTab === "ledger"}
         <LedgerTab {accounts} {transactions} {bills} onrefresh={loadAll} />
+      {:else if activeTab === "import"}
+        <ImportTab
+          {accounts}
+          {accountMappings}
+          {reviewItems}
+          onrefresh={loadAll}
+        />
       {:else if activeTab === "manage"}
         <ManageTab
           {accounts}

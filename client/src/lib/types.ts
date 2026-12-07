@@ -176,3 +176,74 @@ export interface BsSummary {
   net_worth_yen: number;
   assets_by_account: AccountAssetRow[];
 }
+
+export type ImportProvider = "moneytree" | "moneyforward";
+
+export interface AccountMapping {
+  id: number;
+  provider: ImportProvider;
+  external_account_key: string;
+  account_id: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UnmappedAccount {
+  provider: ImportProvider;
+  external_account_key: string;
+  institution: string;
+  account_name: string;
+  row_count: number;
+  sample_merchant: string;
+}
+
+export interface AccountBalanceReport {
+  account_id: number;
+  account_name: string;
+  kind: AccountKind;
+  anchored_balance_yen: number;
+  anchored_at: string | null;
+  computed_balance_yen: number;
+  delta_yen: number;
+  reported_balance_yen: number | null;
+  discrepancy_yen: number | null;
+}
+
+export interface ImportPreviewRow {
+  row_number: number;
+  occurred_on: string;
+  account_name: string;
+  description: string;
+  signed_amount_yen: number;
+  category: string;
+  outcome: string;
+  note: string | null;
+}
+
+export interface ImportReport {
+  provider: ImportProvider;
+  dry_run: boolean;
+  total_rows: number;
+  imported: number;
+  deduplicated: number;
+  reconciled_tentative: number;
+  needs_review: number;
+  settled_bills: number;
+  last_reconciled_at: string | null;
+  unmapped_accounts: UnmappedAccount[];
+  account_balances: AccountBalanceReport[];
+  preview_rows: ImportPreviewRow[];
+}
+
+export interface ReviewCandidate {
+  candidate_transaction_id: number;
+  reason: string;
+  amount_diff_yen: number;
+  date_diff_days: number;
+  candidate: Transaction;
+}
+
+export interface ReviewItem {
+  transaction: Transaction;
+  candidates: ReviewCandidate[];
+}

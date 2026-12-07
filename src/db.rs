@@ -1,7 +1,7 @@
 //! `SQLite` ledger database in WAL mode with 0600 file permissions and `PRAGMA user_version` schema management.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Mutex, MutexGuard},
 };
@@ -16,18 +16,23 @@ use crate::{
     },
     calendar::{Date, effective_business_day, validate_hhmm, validate_year_month},
     domain::{
-        Account, AccountKind, AssetKind, BalanceAnchorUpdate, Bill, BillStatus, BillingRule,
-        CategoryRule, Holding, HoldingTrade, MarketPrice, NewAccount, NewBill, NewBillingRule,
-        NewCategoryRule, NewHolding, NewTransaction, PatchAccount, PatchBill, PatchBillingRule,
-        PatchHolding, PatchTransaction, PaymentMethod, TradeSide, Transaction, TransactionKind,
-        TransactionStatus, UpsertMarketPrice, evaluate_holding_yen, format_quantity_micros,
-        match_category, parse_quantity_micros, validate_billing_day, validate_currency,
-        validate_url,
+        Account, AccountKind, AccountMapping, AssetKind, BalanceAnchorUpdate, Bill, BillStatus,
+        BillingRule, CategoryRule, Holding, HoldingTrade, ImportProvider, MarketPrice, NewAccount,
+        NewAccountMapping, NewBill, NewBillingRule, NewCategoryRule, NewHolding, NewTransaction,
+        PatchAccount, PatchBill, PatchBillingRule, PatchHolding, PatchTransaction, PaymentMethod,
+        ResolveReviewAction, ResolveReviewRequest, ReviewCandidate, ReviewItem, TradeSide,
+        Transaction, TransactionKind, TransactionStatus, UpsertMarketPrice, evaluate_holding_yen,
+        format_quantity_micros, match_category, parse_quantity_micros, validate_billing_day,
+        validate_currency, validate_url,
     },
     error::Error,
+    importer::{
+        ImportAction, ImportReport, ReconcileContext, parse_moneyforward, parse_moneytree,
+        plan_import,
+    },
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 
 const SCHEMA_V1_SQL: &str = "BEGIN;
@@ -131,6 +136,42 @@ CREATE TABLE market_prices (
 PRAGMA user_version = 1;
 COMMIT;";
 
+const SCHEMA_V2_MIGRATION_SQL: &str = "BEGIN;
+ALTER TABLE transactions ADD COLUMN exclude_from_pl INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE account_mappings (
+    id INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL CHECK (provider IN ('moneytree', 'moneyforward')),
+    external_account_key TEXT NOT NULL,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE(provider, external_account_key)
+);
+CREATE TABLE imported_keys (
+    external_key TEXT PRIMARY KEY,
+    transaction_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX idx_imported_keys_tx ON imported_keys(transaction_id);
+CREATE TABLE reconciliation_candidates (
+    id INTEGER PRIMARY KEY,
+    transaction_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    candidate_transaction_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    amount_diff_yen INTEGER NOT NULL,
+    date_diff_days INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE(transaction_id, candidate_transaction_id)
+);
+CREATE INDEX idx_reconcile_cand_tx ON reconciliation_candidates(transaction_id);
+CREATE TABLE ledger_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+PRAGMA user_version = 2;
+COMMIT;";
+
 #[derive(Debug, Default)]
 pub struct BillFilter {
     pub status: Option<BillStatus>,
@@ -221,7 +262,11 @@ impl Store {
         }
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0 => connection.execute_batch(SCHEMA_V1_SQL)?,
+            0 => {
+                connection.execute_batch(SCHEMA_V1_SQL)?;
+                connection.execute_batch(SCHEMA_V2_MIGRATION_SQL)?;
+            }
+            1 => connection.execute_batch(SCHEMA_V2_MIGRATION_SQL)?,
             SCHEMA_VERSION => {}
             other => {
                 tracing::error!(
@@ -836,19 +881,13 @@ impl Store {
         }
         // Re-validate transfer invariant after patch
         match cur.kind {
-            TransactionKind::Transfer => match cur.transfer_peer_account_id {
-                None => {
-                    return Err(Error::Invalid(
-                        "transfer_peer_account_id is required for transfer".to_owned(),
-                    ));
-                }
-                Some(peer) if peer == cur.account_id => {
+            TransactionKind::Transfer => {
+                if cur.transfer_peer_account_id == Some(cur.account_id) {
                     return Err(Error::Invalid(
                         "transfer_peer_account_id must differ from account_id".to_owned(),
                     ));
                 }
-                Some(_) => {}
-            },
+            }
             TransactionKind::Expense | TransactionKind::Income => {
                 cur.transfer_peer_account_id = None;
             }
@@ -923,6 +962,266 @@ impl Store {
             return Err(Error::NotFound(format!("category_rule {id} not found")));
         }
         Ok(())
+    }
+
+    // ---------------- Account Mappings & Statement Imports ----------------
+
+    pub(crate) fn list_account_mappings(
+        &self,
+        provider: Option<ImportProvider>,
+    ) -> Result<Vec<AccountMapping>, Error> {
+        let conn = self.conn();
+        let all = list_account_mappings_tx(&conn)?;
+        Ok(match provider {
+            Some(p) => all.into_iter().filter(|m| m.provider == p).collect(),
+            None => all,
+        })
+    }
+
+    pub(crate) fn upsert_account_mapping(
+        &self,
+        input: &NewAccountMapping,
+    ) -> Result<AccountMapping, Error> {
+        input.validate().map_err(Error::Invalid)?;
+        let conn = self.conn();
+        ensure_account_exists(&conn, input.account_id)?;
+        let key = input.external_account_key.trim();
+        conn.execute(
+            &format!(
+                "INSERT INTO account_mappings (provider, external_account_key, account_id, updated_at)
+                 VALUES (?1, ?2, ?3, ({NOW_SQL}))
+                 ON CONFLICT(provider, external_account_key) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    updated_at = ({NOW_SQL})"
+            ),
+            params![input.provider.as_str(), key, input.account_id],
+        )?;
+        conn.query_row(
+            "SELECT id, provider, external_account_key, account_id, created_at, updated_at
+             FROM account_mappings WHERE provider = ?1 AND external_account_key = ?2",
+            params![input.provider.as_str(), key],
+            row_to_account_mapping,
+        )
+        .map_err(Error::from)
+    }
+
+    pub(crate) fn delete_account_mapping(&self, id: i64) -> Result<(), Error> {
+        let conn = self.conn();
+        let changed = conn.execute("DELETE FROM account_mappings WHERE id = ?1", [id])?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("account_mapping {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn import_statement(
+        &self,
+        provider: ImportProvider,
+        bytes: &[u8],
+        filename: Option<&str>,
+        dry_run: bool,
+    ) -> Result<ImportReport, Error> {
+        let rows = match provider {
+            ImportProvider::Moneytree => parse_moneytree(bytes, filename),
+            ImportProvider::Moneyforward => parse_moneyforward(bytes),
+        }
+        .map_err(Error::Invalid)?;
+
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+
+        let accounts = list_accounts_tx(&tx)?;
+        let billing_rules = list_billing_rules_tx(&tx)?;
+        let bills = list_all_bills_tx(&tx)?;
+        let existing_transactions = list_all_transactions_tx(&tx)?;
+        let existing_external_keys = list_all_external_keys_tx(&tx)?;
+        let category_rules = list_category_rules_tx(&tx)?;
+        let account_mappings = list_account_mappings_tx(&tx)?;
+
+        let ctx = ReconcileContext {
+            accounts: &accounts,
+            billing_rules: &billing_rules,
+            bills: &bills,
+            existing_transactions: &existing_transactions,
+            existing_external_keys: &existing_external_keys,
+            category_rules: &category_rules,
+            account_mappings: &account_mappings,
+        };
+
+        let mut plan = plan_import(provider, dry_run, &rows, &ctx);
+        if dry_run {
+            plan.report.last_reconciled_at = get_ledger_meta_tx(&tx, "last_reconciled_at")?;
+            return Ok(plan.report);
+        }
+
+        if !plan.report.unmapped_accounts.is_empty() {
+            let names: Vec<&str> = plan
+                .report
+                .unmapped_accounts
+                .iter()
+                .map(|u| u.external_account_key.as_str())
+                .collect();
+            return Err(Error::Invalid(format!(
+                "未登録の口座名があります。口座マッピングを設定してから再実行してください: {}",
+                names.join(", ")
+            )));
+        }
+
+        for action in &plan.actions {
+            apply_import_action_tx(&tx, action)?;
+        }
+
+        let now_ts: String = tx.query_row(&format!("SELECT {NOW_SQL}"), [], |r| r.get(0))?;
+        tx.execute(
+            &format!(
+                "INSERT INTO ledger_meta (key, value, updated_at)
+                 VALUES ('last_reconciled_at', ?1, ({NOW_SQL}))
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = ({NOW_SQL})"
+            ),
+            [&now_ts],
+        )?;
+        tx.commit()?;
+        plan.report.last_reconciled_at = Some(now_ts);
+        Ok(plan.report)
+    }
+
+    pub(crate) fn list_review_items(&self) -> Result<Vec<ReviewItem>, Error> {
+        let conn = self.conn();
+        let all_txs = list_all_transactions_tx(&conn)?;
+        let tx_by_id: HashMap<i64, Transaction> =
+            all_txs.iter().cloned().map(|t| (t.id, t)).collect();
+
+        let mut stmt = conn.prepare(
+            "SELECT transaction_id, candidate_transaction_id, reason, amount_diff_yen, date_diff_days
+             FROM reconciliation_candidates
+             ORDER BY transaction_id DESC, ABS(amount_diff_yen) ASC, ABS(date_diff_days) ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut cand_map: HashMap<i64, Vec<ReviewCandidate>> = HashMap::new();
+        for row in rows {
+            let (tx_id, cand_id, reason, amount_diff_yen, date_diff_days) = row?;
+            if let Some(candidate) = tx_by_id.get(&cand_id).cloned() {
+                cand_map.entry(tx_id).or_default().push(ReviewCandidate {
+                    candidate_transaction_id: cand_id,
+                    reason,
+                    amount_diff_yen,
+                    date_diff_days,
+                    candidate,
+                });
+            }
+        }
+
+        let items = all_txs
+            .into_iter()
+            .filter(|t| t.status == TransactionStatus::NeedsReview)
+            .map(|transaction| {
+                let candidates = cand_map.remove(&transaction.id).unwrap_or_default();
+                ReviewItem {
+                    transaction,
+                    candidates,
+                }
+            })
+            .collect();
+        Ok(items)
+    }
+
+    pub(crate) fn resolve_review(
+        &self,
+        id: i64,
+        req: &ResolveReviewRequest,
+    ) -> Result<Transaction, Error> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let review_tx = get_transaction_tx(&tx, id)?;
+        if review_tx.status != TransactionStatus::NeedsReview {
+            return Err(Error::Invalid(format!(
+                "transaction {id} is not in needs_review status"
+            )));
+        }
+
+        let result = match req.action {
+            ResolveReviewAction::ConfirmSeparate => {
+                tx.execute(
+                    &format!(
+                        "UPDATE transactions SET status = 'confirmed', updated_at = ({NOW_SQL}) WHERE id = ?1"
+                    ),
+                    [id],
+                )?;
+                tx.execute(
+                    "DELETE FROM reconciliation_candidates WHERE transaction_id = ?1",
+                    [id],
+                )?;
+                get_transaction_tx(&tx, id)?
+            }
+            ResolveReviewAction::Merge => {
+                let target_id = req.target_transaction_id.ok_or_else(|| {
+                    Error::Invalid("target_transaction_id is required for merge".to_owned())
+                })?;
+                if target_id == id {
+                    return Err(Error::Invalid(
+                        "target_transaction_id must differ from transaction id".to_owned(),
+                    ));
+                }
+                let target = get_transaction_tx(&tx, target_id)?;
+                let merged_merchant = if review_tx.merchant.trim().is_empty() {
+                    target.merchant.clone()
+                } else {
+                    review_tx.merchant.clone()
+                };
+                let merged_category = if (target.category.trim().is_empty()
+                    || target.category == "未分類")
+                    && !review_tx.category.trim().is_empty()
+                    && review_tx.category != "未分類"
+                {
+                    review_tx.category.clone()
+                } else {
+                    target.category.clone()
+                };
+
+                tx.execute(
+                    &format!(
+                        "UPDATE transactions SET
+                            status = 'confirmed',
+                            occurred_on = ?1,
+                            amount_yen = ?2,
+                            merchant = ?3,
+                            category = ?4,
+                            updated_at = ({NOW_SQL})
+                         WHERE id = ?5"
+                    ),
+                    params![
+                        review_tx.occurred_on,
+                        review_tx.amount_yen,
+                        merged_merchant,
+                        merged_category,
+                        target_id,
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE imported_keys SET transaction_id = ?1 WHERE transaction_id = ?2",
+                    params![target_id, id],
+                )?;
+                if let Some(ref ext) = review_tx.external_key {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO imported_keys (external_key, transaction_id) VALUES (?1, ?2)",
+                        params![ext, target_id],
+                    )?;
+                }
+                tx.execute("DELETE FROM transactions WHERE id = ?1", [id])?;
+                get_transaction_tx(&tx, target_id)?
+            }
+        };
+
+        tx.commit()?;
+        Ok(result)
     }
 
     // ---------------- Holdings & Market Prices ----------------
@@ -1155,7 +1454,17 @@ impl Store {
         let rules = list_billing_rules_tx(&conn)?;
         let bills = list_all_bills_tx(&conn)?;
         let txs = list_all_transactions_tx(&conn)?;
-        Ok(compute_runway(&accounts, &rules, &bills, &txs))
+        let mut report = compute_runway(&accounts, &rules, &bills, &txs);
+        if let Some(meta_ts) = get_ledger_meta_tx(&conn, "last_reconciled_at")? {
+            let take_meta = report
+                .last_reconciled_at
+                .as_deref()
+                .is_none_or(|cur| meta_ts.as_str() > cur);
+            if take_meta {
+                report.last_reconciled_at = Some(meta_ts);
+            }
+        }
+        Ok(report)
     }
 
     pub(crate) fn summary_pl(&self, month: &str) -> Result<PlSummary, Error> {
@@ -1442,7 +1751,7 @@ fn get_transaction_tx(conn: &Connection, id: i64) -> Result<Transaction, Error> 
     conn.query_row(
         "SELECT id, account_id, occurred_on, kind, transfer_peer_account_id, amount_yen,
                 status, merchant, category, memo, source, external_key, evidence_url,
-                created_at, updated_at
+                exclude_from_pl, created_at, updated_at
          FROM transactions WHERE id = ?1",
         [id],
         row_to_transaction,
@@ -1454,11 +1763,143 @@ fn list_all_transactions_tx(conn: &Connection) -> Result<Vec<Transaction>, Error
     let mut stmt = conn.prepare(
         "SELECT id, account_id, occurred_on, kind, transfer_peer_account_id, amount_yen,
                 status, merchant, category, memo, source, external_key, evidence_url,
-                created_at, updated_at
+                exclude_from_pl, created_at, updated_at
          FROM transactions ORDER BY occurred_on DESC, id DESC",
     )?;
     let rows = stmt.query_map([], row_to_transaction)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Error::from)
+}
+
+fn apply_import_action_tx(tx: &Connection, action: &ImportAction) -> Result<(), Error> {
+    match action {
+        ImportAction::SettleBill { bill_id } => {
+            tx.execute(
+                &format!(
+                    "UPDATE bills SET status = 'paid', updated_at = ({NOW_SQL}) WHERE id = ?1"
+                ),
+                [bill_id],
+            )?;
+        }
+        ImportAction::PromoteTentative(promo) => {
+            tx.execute(
+                &format!(
+                    "UPDATE transactions SET
+                        status = 'confirmed',
+                        occurred_on = ?1,
+                        merchant = ?2,
+                        category = COALESCE(?3, category),
+                        updated_at = ({NOW_SQL})
+                     WHERE id = ?4"
+                ),
+                params![
+                    promo.occurred_on,
+                    promo.merchant,
+                    promo.category,
+                    promo.target_transaction_id,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO imported_keys (external_key, transaction_id) VALUES (?1, ?2)",
+                params![promo.external_key, promo.target_transaction_id],
+            )?;
+        }
+        ImportAction::Insert(ins) => {
+            tx.execute(
+                "INSERT INTO transactions (
+                    account_id, occurred_on, kind, transfer_peer_account_id, amount_yen,
+                    status, merchant, category, memo, source, external_key, exclude_from_pl
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    ins.account_id,
+                    ins.occurred_on,
+                    ins.kind.as_str(),
+                    ins.transfer_peer_account_id,
+                    ins.amount_yen,
+                    ins.status.as_str(),
+                    ins.merchant,
+                    ins.category,
+                    ins.memo,
+                    ins.source,
+                    ins.external_key,
+                    i64::from(ins.exclude_from_pl),
+                ],
+            )?;
+            let new_tx_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO imported_keys (external_key, transaction_id) VALUES (?1, ?2)",
+                params![ins.external_key, new_tx_id],
+            )?;
+            for extra in &ins.extra_keys {
+                tx.execute(
+                    "INSERT INTO imported_keys (external_key, transaction_id) VALUES (?1, ?2)",
+                    params![extra, new_tx_id],
+                )?;
+            }
+            for cand in &ins.review_candidates {
+                tx.execute(
+                    "INSERT INTO reconciliation_candidates (
+                        transaction_id, candidate_transaction_id, reason,
+                        amount_diff_yen, date_diff_days
+                    ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        new_tx_id,
+                        cand.candidate_transaction_id,
+                        cand.reason,
+                        cand.amount_diff_yen,
+                        cand.date_diff_days,
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn get_ledger_meta_tx(conn: &Connection, key: &str) -> Result<Option<String>, Error> {
+    conn.query_row("SELECT value FROM ledger_meta WHERE key = ?1", [key], |r| {
+        r.get(0)
+    })
+    .optional()
+    .map_err(Error::from)
+}
+
+fn list_account_mappings_tx(conn: &Connection) -> Result<Vec<AccountMapping>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, provider, external_account_key, account_id, created_at, updated_at
+         FROM account_mappings ORDER BY provider ASC, external_account_key ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_account_mapping)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Error::from)
+}
+
+fn list_all_external_keys_tx(conn: &Connection) -> Result<HashSet<String>, Error> {
+    let mut keys = HashSet::new();
+    let mut stmt1 = conn.prepare(
+        "SELECT external_key FROM transactions WHERE external_key IS NOT NULL AND external_key != ''",
+    )?;
+    for row in stmt1.query_map([], |r| r.get::<_, String>(0))? {
+        keys.insert(row?);
+    }
+    let mut stmt2 = conn.prepare("SELECT external_key FROM imported_keys")?;
+    for row in stmt2.query_map([], |r| r.get::<_, String>(0))? {
+        keys.insert(row?);
+    }
+    Ok(keys)
+}
+
+fn row_to_account_mapping(row: &Row<'_>) -> rusqlite::Result<AccountMapping> {
+    let provider_str: String = row.get(1)?;
+    let provider = ImportProvider::parse(&provider_str).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, msg.into())
+    })?;
+    Ok(AccountMapping {
+        id: row.get(0)?,
+        provider,
+        external_account_key: row.get(2)?,
+        account_id: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
 }
 
 fn list_category_rules_tx(conn: &Connection) -> Result<Vec<CategoryRule>, Error> {
@@ -1600,6 +2041,7 @@ fn row_to_transaction(row: &Row<'_>) -> rusqlite::Result<Transaction> {
     let status = TransactionStatus::parse(&status_str).map_err(|msg| {
         rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, msg.into())
     })?;
+    let exclude_from_pl: i64 = row.get(13)?;
     Ok(Transaction {
         id: row.get(0)?,
         account_id: row.get(1)?,
@@ -1614,8 +2056,9 @@ fn row_to_transaction(row: &Row<'_>) -> rusqlite::Result<Transaction> {
         source: row.get(10)?,
         external_key: row.get(11)?,
         evidence_url: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        exclude_from_pl: exclude_from_pl != 0,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 

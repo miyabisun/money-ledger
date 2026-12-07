@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{FromRequest, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
@@ -15,13 +15,16 @@ use serde_json::{Value, json};
 use crate::{
     db::{BillFilter, Store, TransactionFilter},
     domain::{
-        BalanceAnchorUpdate, BillStatus, HoldingTrade, NewAccount, NewBill, NewBillingRule,
-        NewCategoryRule, NewHolding, NewTransaction, PatchAccount, PatchBill, PatchBillingRule,
-        PatchHolding, PatchTransaction, TransactionKind, TransactionStatus, UpsertMarketPrice,
+        BalanceAnchorUpdate, BillStatus, HoldingTrade, ImportProvider, NewAccount,
+        NewAccountMapping, NewBill, NewBillingRule, NewCategoryRule, NewHolding, NewTransaction,
+        PatchAccount, PatchBill, PatchBillingRule, PatchHolding, PatchTransaction,
+        ResolveReviewRequest, TransactionKind, TransactionStatus, UpsertMarketPrice,
     },
     error::Error,
     notify::{NotifyRequest, send_notifications},
 };
+
+const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 
 pub type AppState = Arc<Store>;
 
@@ -70,6 +73,18 @@ struct PlQuery {
 }
 
 #[derive(Deserialize)]
+struct MappingQuery {
+    provider: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ImportQuery {
+    #[serde(default)]
+    dry_run: bool,
+    filename: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum IngestPayload {
     Wrapped { transactions: Vec<NewTransaction> },
@@ -108,6 +123,21 @@ pub fn api_router(state: AppState) -> Router {
             get(get_transaction)
                 .patch(update_transaction)
                 .delete(delete_transaction),
+        )
+        .route("/transactions/{id}/resolve", post(resolve_review))
+        .route("/reconciliation/reviews", get(list_review_items))
+        .route(
+            "/account-mappings",
+            get(list_account_mappings).post(upsert_account_mapping),
+        )
+        .route("/account-mappings/{id}", delete(delete_account_mapping))
+        .route(
+            "/import/moneytree",
+            post(import_moneytree).layer(DefaultBodyLimit::max(MAX_IMPORT_BYTES)),
+        )
+        .route(
+            "/import/moneyforward",
+            post(import_moneyforward).layer(DefaultBodyLimit::max(MAX_IMPORT_BYTES)),
         )
         .route(
             "/category-rules",
@@ -486,4 +516,126 @@ async fn notify(
     let runway = store.runway()?;
     let result = send_notifications(&runway, req.free_cash_threshold_yen).await?;
     Ok(Json(json!(result)))
+}
+
+async fn list_account_mappings(
+    State(store): State<AppState>,
+    Query(q): Query<MappingQuery>,
+) -> Result<Json<Value>, Error> {
+    let provider = match q.provider.as_deref() {
+        Some(s) if !s.is_empty() => Some(ImportProvider::parse(s).map_err(Error::Invalid)?),
+        _ => None,
+    };
+    let items = store.list_account_mappings(provider)?;
+    Ok(Json(json!(items)))
+}
+
+async fn upsert_account_mapping(
+    State(store): State<AppState>,
+    ApiJson(input): ApiJson<NewAccountMapping>,
+) -> Result<Json<Value>, Error> {
+    let item = store.upsert_account_mapping(&input)?;
+    Ok(Json(json!(item)))
+}
+
+async fn delete_account_mapping(
+    State(store): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Error> {
+    store.delete_account_mapping(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_review_items(State(store): State<AppState>) -> Result<Json<Value>, Error> {
+    let items = store.list_review_items()?;
+    Ok(Json(json!(items)))
+}
+
+async fn resolve_review(
+    State(store): State<AppState>,
+    Path(id): Path<i64>,
+    ApiJson(req): ApiJson<ResolveReviewRequest>,
+) -> Result<Json<Value>, Error> {
+    let item = store.resolve_review(id, &req)?;
+    Ok(Json(json!(item)))
+}
+
+async fn import_moneytree(
+    State(store): State<AppState>,
+    Query(q): Query<ImportQuery>,
+    req: Request,
+) -> Result<Json<Value>, Error> {
+    handle_statement_import(store, ImportProvider::Moneytree, q, req).await
+}
+
+async fn import_moneyforward(
+    State(store): State<AppState>,
+    Query(q): Query<ImportQuery>,
+    req: Request,
+) -> Result<Json<Value>, Error> {
+    handle_statement_import(store, ImportProvider::Moneyforward, q, req).await
+}
+
+async fn handle_statement_import(
+    store: AppState,
+    provider: ImportProvider,
+    query: ImportQuery,
+    req: Request,
+) -> Result<Json<Value>, Error> {
+    let is_multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+
+    let (bytes, filename, dry_run) = if is_multipart {
+        let mut multipart = Multipart::from_request(req, &())
+            .await
+            .map_err(|e| Error::Invalid(format!("invalid multipart upload: {e}")))?;
+        let mut file_bytes: Option<Vec<u8>> = None;
+        let mut file_name = query.filename;
+        let mut dry_run = query.dry_run;
+        while let Some(field) = multipart
+            .next_field()
+            .await
+            .map_err(|e| Error::Invalid(format!("failed reading multipart field: {e}")))?
+        {
+            match field.name() {
+                Some("file") => {
+                    if let Some(name) = field.file_name() {
+                        file_name = Some(name.to_owned());
+                    }
+                    let data = field
+                        .bytes()
+                        .await
+                        .map_err(|e| Error::Invalid(format!("failed reading file bytes: {e}")))?;
+                    if data.len() > MAX_IMPORT_BYTES {
+                        return Err(Error::Invalid(
+                            "uploaded file exceeds 16 MiB limit".to_owned(),
+                        ));
+                    }
+                    file_bytes = Some(data.to_vec());
+                }
+                Some("dry_run") => {
+                    let val = field
+                        .text()
+                        .await
+                        .map_err(|e| Error::Invalid(format!("invalid dry_run field: {e}")))?;
+                    dry_run = matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1");
+                }
+                _ => {}
+            }
+        }
+        let bytes = file_bytes
+            .ok_or_else(|| Error::Invalid("missing 'file' field in multipart upload".to_owned()))?;
+        (bytes, file_name, dry_run)
+    } else {
+        let data = axum::body::to_bytes(req.into_body(), MAX_IMPORT_BYTES)
+            .await
+            .map_err(|e| Error::Invalid(format!("failed reading upload body: {e}")))?;
+        (data.to_vec(), query.filename, query.dry_run)
+    };
+
+    let report = store.import_statement(provider, &bytes, filename.as_deref(), dry_run)?;
+    Ok(Json(json!(report)))
 }
